@@ -1,0 +1,6 @@
+# Personal/local files - do not commit
+memory-compact.md
+fix-telegram-memory.py
+install-compact-memory.sh
+setup-repo.sh
+*.bak

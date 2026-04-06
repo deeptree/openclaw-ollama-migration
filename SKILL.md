@@ -555,6 +555,164 @@ chmod +x migrate-to-ollama.sh
 
 ---
 
+## Phase 2: Memory Restructuring for Small Models
+
+After migrating the model, you'll likely discover your agent has "amnesia" — it no longer remembers
+anything about your projects, preferences, or past conversations. This section explains why and how to fix it.
+
+### Why does the agent lose its memory?
+
+OpenClaw's memory system uses a 3-tier markdown hierarchy (`L0_active`, `L1_recent`, `L2_knowledge`)
+stored under `~/.openclaw/workspace/memory/`. These files were designed to be injected into the context
+of large models with 200k+ token windows. When you switch to a small model (e.g., 32k context), the
+memory files alone may consume most of the available context, leaving no room for the conversation,
+tool calls, or system prompt.
+
+Additionally:
+- The SQLite vector database (`memory/main.sqlite`) may be empty — real memories are often stored
+  only as markdown files, not in the vector DB
+- `MEMORY.md` in the workspace directory only loads for the **main agent session**
+- Messaging channel configs (e.g., Telegram group `systemPrompt` fields) are hardcoded in
+  `openclaw.json` and do **not** reference `MEMORY.md`
+- Even if you compress `MEMORY.md`, your messaging channels won't see it unless you inject it explicitly
+
+### Solution 1: Compress memory for small context windows
+
+Reduce your multi-file memory (often 20k+ tokens) into a single compact file (~500-1000 tokens).
+This is a 95-97% reduction that preserves essential context.
+
+**Compression principles:**
+- Telegraphic style — facts and relationships only, no verbose prose
+- Priority ordering — most important info first (identity → active projects → tasks → tech stack)
+- One line per item — no multi-paragraph descriptions
+- Skip historical logs — only keep current state and recent events
+
+**Example compact memory format:**
+
+```markdown
+# Core Memory
+
+## Identity
+[Your role] — [Organization], [Domain expertise]
+
+## Projects (priority order)
+1. project-alpha — [active] Main product, [one-line description]
+2. project-beta — [active] Side project, [one-line description]
+3. project-gamma — [planning] Future initiative
+
+## Scheduled Jobs
+| Job | Schedule | Status |
+|-----|----------|--------|
+| daily-report | 08:00 weekdays | ✅ |
+| blog-post | 05:00 daily | ❌ timeout |
+
+## Tech Stack
+- Agent: OpenClaw + Ollama (gemma4:e2b)
+- Languages: Python, Node.js, Swift
+- Deploy: Cloudflare Pages
+
+## Recent Events
+- 2026-04-05: Migrated from cloud API to local Gemma
+- 2026-04-01: Completed new project spec
+```
+
+**Steps to install:**
+
+```bash
+# 1. Backup original memory
+cp ~/.openclaw/workspace/MEMORY.md ~/.openclaw/workspace/MEMORY.md.bak
+cp -r ~/.openclaw/workspace/memory ~/.openclaw/workspace/memory-backup-$(date +%Y%m%d)
+
+# 2. Write your compressed memory to MEMORY.md
+# (create the content manually or with a script)
+cat > ~/.openclaw/workspace/MEMORY.md << 'EOF'
+# Core Memory
+## Identity
+...your compressed content here...
+EOF
+
+# 3. Restart
+openclaw gateway restart
+```
+
+### Solution 2: Inject memory into messaging channels
+
+For Telegram (or other messaging integrations), each group has its own `systemPrompt` in
+`openclaw.json`. These prompts are completely independent of `MEMORY.md`. You must inject the
+compressed memory directly into each group's system prompt.
+
+**Automated injection script** (`inject-memory.py`):
+
+```python
+#!/usr/bin/env python3
+"""Inject compressed memory into Telegram group systemPrompts."""
+
+import json
+import shutil
+from pathlib import Path
+
+OPENCLAW_DIR = Path.home() / ".openclaw"
+CONFIG_PATH = OPENCLAW_DIR / "openclaw.json"
+MEMORY_PATH = OPENCLAW_DIR / "workspace" / "MEMORY.md"
+MARKER = "【Core Memory】"
+
+# Read config and memory
+with open(CONFIG_PATH) as f:
+    config = json.load(f)
+
+with open(MEMORY_PATH) as f:
+    memory = f.read().strip()
+
+# Backup config
+shutil.copy2(CONFIG_PATH, str(CONFIG_PATH) + ".bak")
+
+# Inject into each Telegram group's systemPrompt
+modified = 0
+groups = config.get("telegram", {}).get("groups", [])
+for group in groups:
+    prompt = group.get("systemPrompt", "")
+    if MARKER in prompt:
+        print(f"  Skipping group (already has memory marker)")
+        continue
+    group["systemPrompt"] = f"{MARKER}\\n{memory}\\n{MARKER}\\n\\n{prompt}"
+    modified += 1
+
+# Save
+with open(CONFIG_PATH, "w") as f:
+    json.dump(config, f, indent=2, ensure_ascii=False)
+
+print(f"Injected memory into {modified} group(s). Restart gateway to apply.")
+```
+
+The `MARKER` makes the script idempotent — running it twice won't duplicate the memory block.
+
+### Token budget planning
+
+When working with small context windows, plan your token budget carefully:
+
+| Component | 32k model | 128k model |
+|-----------|-----------|------------|
+| System prompt + memory | ~2-4k | ~8-16k |
+| User message + history | ~8-12k | ~32-48k |
+| Tool calls + responses | ~8-12k | ~32-48k |
+| Safety margin | ~4-8k | ~16-32k |
+
+**Rule of thumb:** Keep memory injection under **2k tokens** for 32k models,
+under **8k tokens** for 128k models.
+
+### Additional tips
+
+- **Disable `memorySearch`** in `openclaw.json` (`"enabled": false`) — small models generate
+  low-quality embeddings that make semantic memory search unreliable
+- **Test memory injection:** Ask your agent "What projects are we working on?" — if it says
+  "I have no history" or "I cannot access previous conversations", memory isn't reaching the model
+- **Always restart gateway** after any config change: `openclaw gateway restart`
+- **Keep backups** of original memory files — you'll want them when switching back to a larger model
+- **Update memory periodically** — the compact file is a snapshot; set a reminder to refresh it
+  when project priorities or status change significantly
+
+---
+
 ## Reverting to cloud provider
 
 If you need to switch back:
